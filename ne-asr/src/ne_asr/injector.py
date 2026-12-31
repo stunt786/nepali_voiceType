@@ -327,6 +327,7 @@ class InjectorController:
         on_state: Callable[[str, str], None] | None = None,
         on_transcript: Callable[[str, str, int], None] | None = None,
         on_partial: Callable[[str, str, int], None] | None = None,
+        on_audio_level: Callable[[float], None] | None = None,
     ) -> None:
         self._client = client
         self._injector = injector
@@ -348,6 +349,7 @@ class InjectorController:
         self._on_state = on_state
         self._on_transcript = on_transcript
         self._on_partial = on_partial
+        self._on_audio_level = on_audio_level
         self._events: queue.Queue[str] = queue.Queue()
         self._stop_event = threading.Event()
         self._error_until: float | None = None
@@ -424,7 +426,9 @@ class InjectorController:
 
     def _start_partial_poller(self) -> None:
         """Poll the daemon for live transcript updates while recording."""
-        if self._on_partial is None or not config.partials_enabled():
+        if (self._on_partial is None and self._on_audio_level is None) or (
+            self._on_partial is not None and not config.partials_enabled()
+        ):
             return
         thread = self._partial_thread
         if thread is not None and thread.is_alive():
@@ -472,6 +476,13 @@ class InjectorController:
                     error or "unknown error",
                 )
                 return
+            level = response.get("audio_level", 0.0)
+            if isinstance(level, (int, float)) and not isinstance(level, bool):
+                if self._on_audio_level is not None:
+                    try:
+                        self._on_audio_level(max(0.0, min(1.0, float(level))))
+                    except Exception:  # noqa: BLE001
+                        LOGGER.debug("Audio-level callback failed", exc_info=True)
             if not response.get("partial"):
                 continue
             text = response.get("text", "")

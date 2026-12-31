@@ -472,7 +472,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
     ) -> None:
         super().__init__(application=app)
         self.set_title("ne-asr — Nepali/English Dictation")
-        self.set_default_size(860, 760)
+        self.set_default_size(900, 700)
         self.set_icon_name("audio-input-microphone")
 
         self.port = port
@@ -503,6 +503,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         self._capture_dialog: _ShortcutCaptureDialog | None = None
         self._last_transcript = ""
         self._last_partial = ""
+        self._recording_started_at = 0.0
         self._hud: ListeningHUD | None = None
         if self._hud_enabled and Gtk is not None:
             self._hud = ListeningHUD()
@@ -525,6 +526,8 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             self._shortcuts = validate_shortcut_map(
                 self._settings.shortcuts, fill_defaults=True
             )
+        if self._settings.model_repo:
+            os.environ[config.ENV_MODEL_REPOS] = self._settings.model_repo
 
         self._build_ui()
         self._install_css()
@@ -595,7 +598,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         heading.append(title)
         heading.append(
             self._label(
-                "Offline Nepali/English dictation · live text as you speak",
+                "Offline Nepali/English dictation · systemwide voice input",
                 "app-subtitle",
             )
         )
@@ -610,6 +613,29 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             "Starting ASR daemon…", "muted", wrap=True
         )
         root.append(self.status_detail_label)
+
+        # Keep the main controls discoverable without making users scroll
+        # through diagnostics and shortcut configuration to reach dictation.
+        self.tabs = Gtk.Notebook()
+        self.tabs.set_scrollable(True)
+        self.tabs.set_hexpand(True)
+        self.tabs.set_vexpand(True)
+        root.append(self.tabs)
+
+        def add_tab(child: Any, title: str, icon: str) -> None:
+            tab = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+            image = Gtk.Image.new_from_icon_name(icon)
+            image.set_pixel_size(16)
+            tab.append(image)
+            tab.append(Gtk.Label(label=title))
+            self.tabs.append_page(child, tab)
+
+        settings_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        for page in (settings_page,):
+            page.set_margin_top(14)
+            page.set_margin_bottom(8)
+            page.set_margin_start(2)
+            page.set_margin_end(2)
 
         # Microphone card.
         mic_frame, mic_body = self._make_card()
@@ -640,13 +666,39 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             wrap=True,
         )
         mic_body.append(self.mic_status_label)
-        root.append(mic_frame)
+        settings_page.append(mic_frame)
+
+        model_frame, model_body = self._make_card()
+        model_body.append(self._label("Speech recognition model", "section-title"))
+        model_body.append(self._label(
+            "Choose which offline Nepali/English model the app loads. The change applies when the ASR service next starts.",
+            "muted", wrap=True
+        ))
+        self.model_options = ["Automatic (recommended)", *config.DEFAULT_MODEL_REPOS]
+        model_strings = Gtk.StringList.new(self.model_options)
+        self.model_dropdown = Gtk.DropDown.new(model_strings, None)
+        selected_model = self._settings.model_repo
+        self.model_dropdown.set_selected(
+            self.model_options.index(selected_model)
+            if selected_model in self.model_options else 0
+        )
+        self.model_dropdown.connect("notify::selected", self._on_model_selected)
+        model_body.append(self.model_dropdown)
+        self.model_status_label = self._label("", "muted", wrap=True)
+        model_body.append(self.model_status_label)
+        settings_page.append(model_frame)
 
         # Listening card.
         listen_frame, listen_body = self._make_card()
         listen_body.append(self._label("Listening", "section-title"))
         listen_buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        self.start_button = Gtk.Button(label="●  Start Listening")
+        self.start_button = Gtk.Button()
+        start_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        start_icon = Gtk.Image.new_from_icon_name("audio-input-microphone")
+        start_icon.set_pixel_size(19)
+        start_content.append(start_icon)
+        start_content.append(Gtk.Label(label="Start Listening"))
+        self.start_button.set_child(start_content)
         self.start_button.add_css_class("listen-button")
         self.start_button.add_css_class("suggested-action")
         self.start_button.set_hexpand(True)
@@ -728,7 +780,8 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         transcript_frame = Gtk.Frame()
         transcript_frame.set_child(transcript_scroller)
         listen_body.append(transcript_frame)
-        root.append(listen_frame)
+        # Listening controls and transcript preview live only in the floating
+        # HUD; keep these widgets detached for the existing state controller.
 
         # Shortcuts card.
         shortcuts_frame, shortcuts_body = self._make_card()
@@ -777,7 +830,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             "Shortcuts start when the daemon is ready.", "muted", wrap=True
         )
         shortcuts_body.append(self.shortcuts_status_label)
-        root.append(shortcuts_frame)
+        settings_page.append(shortcuts_frame)
 
         # Activity log card.
         activity_frame, activity_body = self._make_card()
@@ -800,7 +853,8 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         activity_scroller.set_hexpand(True)
         activity_scroller.set_child(self.activity_view)
         activity_body.append(activity_scroller)
-        root.append(activity_frame)
+        settings_page.append(activity_frame)
+        add_tab(settings_page, "Settings", "emblem-system-symbolic")
 
         # Footer.
         self.daemon_status_label = self._label(
@@ -825,7 +879,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         css = b"""
         window { background-color: #eef1f6; }
         .app-root { background-color: #eef1f6; }
-        .app-title { font-size: 22px; font-weight: 800; color: #0f172a; }
+        .app-title { font-size: 25px; font-weight: 800; color: #0f172a; }
         .app-subtitle { font-size: 12px; color: #64748b; }
         .section-title { font-size: 14px; font-weight: 700; color: #1e293b; }
         .muted { color: #64748b; font-size: 12px; }
@@ -839,6 +893,24 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
           border-radius: 16px;
           padding: 16px 18px;
           box-shadow: 0 1px 3px rgba(15, 23, 42, 0.07);
+        }
+        notebook > header {
+          background-color: #e2e8f0;
+          border: 1px solid #d5deea;
+          border-radius: 13px;
+          padding: 4px;
+        }
+        notebook > header tab {
+          border-radius: 9px;
+          padding: 7px 14px;
+          margin: 1px 3px;
+          color: #475569;
+          font-weight: 650;
+        }
+        notebook > header tab:checked {
+          background-color: #ffffff;
+          color: #1d4ed8;
+          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
         }
 
         button { border-radius: 10px; padding: 7px 13px; font-weight: 600; }
@@ -989,6 +1061,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
                 on_state=self._on_worker_state,
                 on_transcript=self._on_worker_transcript,
                 on_partial=self._on_worker_partial,
+                on_audio_level=self._on_worker_audio_level,
             )
             self._controller = controller
             controller.start(strict_hotkey=False)
@@ -1042,6 +1115,9 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
     ) -> None:
         self._post(self._apply_partial, text, language, duration_ms)
 
+    def _on_worker_audio_level(self, level: float) -> None:
+        self._post(self._apply_audio_level, level)
+
     # -- UI update helpers ---------------------------------------------------
 
     def _append_activity_line(self, line: str) -> None:
@@ -1068,6 +1144,8 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         if self._closing:
             return
         self._state = state
+        if state == STATE_RECORDING:
+            self._recording_started_at = time.monotonic()
         for known in (
             "status-idle",
             "status-recording",
@@ -1138,12 +1216,24 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         self._last_partial = display
         if not display:
             return
+        if self._hud is not None and self._hud.visible:
+            self._hud.set_partial(display)
         if self.partial_label is not None:
             self.partial_label.set_text(display)
             self.partial_label.remove_css_class("partial-empty")
             self.partial_label.add_css_class("partial-live")
-        if self._hud is not None and self._hud.visible:
-            self._hud.set_partial(display)
+
+    def _apply_audio_level(self, level: float) -> None:
+        if self._closing or self._state != STATE_RECORDING or self._hud is None:
+            return
+        signal_present = level >= 0.025
+        waited = time.monotonic() - self._recording_started_at
+        has_audio = signal_present or waited < 4.0
+        self._hud.set_audio_level(level, has_audio=has_audio)
+        if not has_audio:
+            self._hud.set_status("NO INPUT · CHECK MIC / FOCUS")
+        else:
+            self._hud.set_status("Listening…")
 
     def _apply_transcript(
         self, text: str, language: str, duration_ms: int
@@ -1167,6 +1257,9 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             self.transcript_meta_label.set_text("No speech detected.")
             self.copy_button.set_sensitive(False)
             self.clear_button.set_sensitive(False)
+            self._append_activity_line(
+                "No speech detected. Check the selected microphone and speak clearly, then try again."
+            )
 
     def _refresh_controls(self) -> None:
         idle = self._state == STATE_IDLE
@@ -1196,6 +1289,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             button.set_sensitive(can_edit)
         self.reset_shortcuts_button.set_sensitive(can_edit)
         self.retry_shortcuts_button.set_sensitive(can_edit)
+        self.model_dropdown.set_sensitive(can_edit)
         self.mic_button.set_sensitive(
             not self._closing
             and not self._mic_probing
@@ -1212,6 +1306,35 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
                 f"{ACTION_LABELS[action]}: "
                 + (shortcut.text if shortcut is not None else "unassigned")
             )
+
+    def _on_model_selected(self, dropdown: Any, *_args: Any) -> None:
+        index = int(dropdown.get_selected())
+        model_repo = "" if index <= 0 else self.model_options[index]
+        if model_repo == self._settings.model_repo:
+            return
+        updated = Settings(
+            shortcuts=dict(self._settings.shortcuts),
+            model_repo=model_repo,
+            version=self._settings.version,
+        )
+        try:
+            save_settings(updated, path=self._settings_path)
+        except SettingsError as exc:
+            self.model_status_label.set_text(f"Could not save model choice: {exc}")
+            self._set_label_style(self.model_status_label, "error-text")
+            return
+        self._settings = updated
+        if model_repo:
+            os.environ[config.ENV_MODEL_REPOS] = model_repo
+        else:
+            os.environ.pop(config.ENV_MODEL_REPOS, None)
+        self.model_status_label.set_text(
+            "Model preference saved. Restart the ASR service to use it."
+        )
+        self._set_label_style(self.model_status_label, "ok-text")
+        self._append_activity_line(
+            f"Speech model preference changed to {model_repo or 'automatic'}."
+        )
 
     def _set_shortcuts_status(self, text: str, css_class: str) -> None:
         self.shortcuts_status_label.set_text(text)
@@ -1484,6 +1607,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             validated = validate_shortcut_map(texts, fill_defaults=True)
             new_settings = Settings(
                 shortcuts=shortcut_map_to_texts(validated),
+                model_repo=self._settings.model_repo,
                 version=self._settings.version,
             )
             save_settings(new_settings, path=self._settings_path)
@@ -1550,6 +1674,8 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             self._append_activity_line(f"Could not reset shortcuts: {exc}")
             return
         self._settings = defaults
+        self.model_dropdown.set_selected(0)
+        self.model_status_label.set_text("Using automatic model selection.")
         self._settings_error = None
         try:
             self._shortcuts = effective_shortcut_bindings(self._settings)

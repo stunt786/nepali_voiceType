@@ -191,7 +191,8 @@ compositors. It is not a working substitute for ydotool on this GNOME machine.
 
 - The injector reads the previous clipboard as plain text (`wl-paste
   --no-newline`), writes the transcript with `wl-copy`, sends the paste
-  shortcut, waits **250 ms**, then restores the previous plain-text clipboard.
+  shortcut, waits **1 second** so slower clients such as office suites can
+  finish reading it, then restores the previous plain-text clipboard.
   Non-text clipboard contents (images, rich HTML) are not preserved.
 - If `wl-copy` fails, the injector logs the fix and (only if `wtype` is
   installed) falls back to `wtype -- <text>`; on GNOME there is no working

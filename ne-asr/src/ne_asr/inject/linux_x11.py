@@ -8,7 +8,7 @@ Flow for :meth:`LinuxX11Injector.inject`:
    instead of ``ctrl+v``.
 4. Send the paste shortcut (``xdotool key --clearmodifiers <shortcut>``); if
    that fails, fall back to ``xdotool type --clearmodifiers --delay 12 -- <text>``.
-5. Wait 250 ms, then restore the previous clipboard contents.
+5. Wait one second, then restore the previous clipboard contents.
 
 Setting ``NE_ASR_X11_FORCE_TYPE=1`` skips the clipboard entirely and types the
 text (useful for apps where paste is blocked).
@@ -30,7 +30,7 @@ LOGGER = logging.getLogger("ne_asr.inject.x11")
 CLIPBOARD_TIMEOUT = 3.0
 PASTE_TIMEOUT = 5.0
 WINDOW_CLASS_TIMEOUT = 1.5
-CLIPBOARD_RESTORE_DELAY_S = 0.25
+CLIPBOARD_RESTORE_DELAY_S = 1.0
 
 
 def is_terminal_class(window_class: str | None) -> bool:

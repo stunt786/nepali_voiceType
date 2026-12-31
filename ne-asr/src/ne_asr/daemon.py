@@ -478,10 +478,23 @@ class ASRDaemon:
 
     def _handle_record_partial(self) -> dict[str, Any]:
         """Return the newest live transcript, or ``partial: false`` if none."""
+        level = 0.0
+        recorder = self._recorder
+        if self._recording and recorder is not None:
+            try:
+                snapshot = recorder.snapshot()
+                sample_rate = int(getattr(recorder, "sample_rate", 16000))
+                recent = np.asarray(snapshot, dtype=np.float32)[-max(1, sample_rate // 8):]
+                if recent.size:
+                    level = min(1.0, float(np.sqrt(np.mean(recent.astype(np.float64) ** 2))) * 12.0)
+            except Exception:
+                level = 0.0
         partial = self._last_partial if self._recording else None
         if not isinstance(partial, dict):
-            return protocol.no_partial_response()
-        return dict(partial)
+            return protocol.ok_response(partial=False, audio_level=level)
+        result = dict(partial)
+        result["audio_level"] = level
+        return result
 
 
 async def _serve(port: int) -> None:

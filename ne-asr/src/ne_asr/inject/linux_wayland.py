@@ -31,7 +31,10 @@ LOGGER = logging.getLogger("ne_asr.inject.wayland")
 
 CLIPBOARD_TIMEOUT = 3.0
 PASTE_TIMEOUT = 5.0
-CLIPBOARD_RESTORE_DELAY_S = 0.25
+# Some desktop applications (notably office suites) fetch clipboard data
+# asynchronously after receiving the paste shortcut. Keep the dictated text
+# available long enough for those clients to finish the transfer.
+CLIPBOARD_RESTORE_DELAY_S = 1.0
 
 # Linux input-event-codes.h values used by ydotool 1.0.x key syntax.
 KEY_LEFTCTRL = 29

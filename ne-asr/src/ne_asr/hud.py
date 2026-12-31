@@ -86,6 +86,18 @@ window.hud {
   color: #7d8799;
   font-style: italic;
 }
+.hud-audio-label { color: #9aa7b8; font-size: 10px; font-weight: 700; }
+.hud-no-audio { color: #ff6b68; }
+progressbar.hud-level trough {
+  min-height: 7px;
+  background-color: rgba(255,255,255,0.13);
+  border-radius: 999px;
+}
+progressbar.hud-level progress {
+  min-height: 7px;
+  background-color: #38d982;
+  border-radius: 999px;
+}
 """
 
 
@@ -115,6 +127,8 @@ class ListeningHUD:
         self._dot: Any | None = None
         self._title: Any | None = None
         self._partial_label: Any | None = None
+        self._level_bar: Any | None = None
+        self._audio_status: Any | None = None
         self._pulse_on = True
         self._pulse_source: int | None = None
         self._visible = False
@@ -163,14 +177,28 @@ class ListeningHUD:
 
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             row.add_css_class("hud-row")
-            self._dot = Gtk.Label(label="●")
-            self._dot.add_css_class("hud-dot")
-            row.append(self._dot)
+            mic_icon = Gtk.Image.new_from_icon_name("audio-input-microphone")
+            mic_icon.set_pixel_size(18)
+            mic_icon.add_css_class("hud-dot")
+            self._dot = mic_icon
+            row.append(mic_icon)
             self._title = Gtk.Label(label="Listening…")
             self._title.add_css_class("hud-title")
             self._title.set_xalign(0.0)
             row.append(self._title)
             frame.append(row)
+
+            meter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self._audio_status = Gtk.Label(label="MIC ACTIVE")
+            self._audio_status.add_css_class("hud-audio-label")
+            self._audio_status.set_xalign(0.0)
+            meter_row.append(self._audio_status)
+            self._level_bar = Gtk.ProgressBar()
+            self._level_bar.add_css_class("hud-level")
+            self._level_bar.set_hexpand(True)
+            self._level_bar.set_fraction(0.0)
+            meter_row.append(self._level_bar)
+            frame.append(meter_row)
 
             self._partial_label = Gtk.Label(label="Speak now — live text appears here")
             self._partial_label.add_css_class("hud-partial")
@@ -260,6 +288,19 @@ class ListeningHUD:
             else:
                 self._partial_label.set_text("Speak now — live text appears here")
                 self._partial_label.add_css_class("hud-partial-empty")
+
+    def set_audio_level(self, level: float, *, has_audio: bool = True) -> None:
+        """Update the live input meter and its no-signal state."""
+        if self._level_bar is not None:
+            with contextlib.suppress(Exception):
+                self._level_bar.set_fraction(max(0.0, min(1.0, float(level))))
+        if self._audio_status is not None:
+            with contextlib.suppress(Exception):
+                self._audio_status.set_text("MIC ACTIVE" if has_audio else "NO AUDIO · CHECK MIC")
+                if has_audio:
+                    self._audio_status.remove_css_class("hud-no-audio")
+                else:
+                    self._audio_status.add_css_class("hud-no-audio")
 
     def destroy(self) -> None:
         """Tear the overlay down (window close / app shutdown)."""

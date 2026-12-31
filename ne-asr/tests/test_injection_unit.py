@@ -105,7 +105,7 @@ def test_x11_paste_argv_clipboard_restore_and_delay(
     assert kwargs[4]["input_text"] == "previous clipboard"
     assert kwargs[0]["timeout"] == 3.0
     assert kwargs[3]["timeout"] == 5.0
-    assert sleeps == [0.25]
+    assert sleeps == [1.0]
 
 
 @pytest.mark.parametrize(
@@ -118,7 +118,7 @@ def test_x11_terminal_uses_ctrl_shift_v(
     assert injector.inject("नमस्ते hello") is True
     assert ["xdotool", "key", "--clearmodifiers", "ctrl+shift+v"] in runner.argvs
     assert ["xdotool", "key", "--clearmodifiers", "ctrl+v"] not in runner.argvs
-    assert sleeps == [0.25]
+    assert sleeps == [1.0]
 
 
 def test_is_terminal_class() -> None:
@@ -151,7 +151,7 @@ def test_x11_paste_failure_falls_back_to_xdotool_type(
         ["xclip", "-selection", "clipboard", "-i"],
     ]
     assert runner.calls[-1][1]["input_text"] == "previous clipboard"
-    assert sleeps == [0.25]
+    assert sleeps == [1.0]
 
 
 def test_x11_force_type_skips_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,7 +291,7 @@ def test_wayland_paste_argv_and_restore(monkeypatch: pytest.MonkeyPatch) -> None
     assert kwargs[1]["capture"] is False  # wl-copy forks; pipes would hang
     assert kwargs[3]["capture"] is False
     assert kwargs[2]["timeout"] == 5.0
-    assert sleeps == [0.25]
+    assert sleeps == [1.0]
 
 
 def test_run_command_capture_false_ignores_inherited_stdio_pipe() -> None:
@@ -377,7 +377,7 @@ def test_wayland_paste_failure_falls_back_to_wtype(
         ["wl-copy"],
     ]
     assert runner.calls[-1][1]["input_text"] == "old clip"
-    assert sleeps == [0.25]
+    assert sleeps == [1.0]
 
 
 def test_wayland_wl_copy_failure_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:

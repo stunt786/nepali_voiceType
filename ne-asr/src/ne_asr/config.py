@@ -327,7 +327,7 @@ def resolve_model(
 # ---------------------------------------------------------------------------
 
 #: Seconds between two live transcription passes while recording.
-DEFAULT_PARTIAL_INTERVAL_S = 1.5
+DEFAULT_PARTIAL_INTERVAL_S = 0.75
 #: Never run a live pass over more audio than this (bounds how long the final
 #: transcription has to wait for an in-flight pass).
 DEFAULT_PARTIAL_MAX_S = 15.0

@@ -52,11 +52,12 @@ class SettingsError(RuntimeError):
 
 @dataclass
 class Settings:
-    """User-editable settings, currently global shortcut bindings."""
+    """User-editable global shortcuts and transcription model preference."""
 
     shortcuts: dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_SHORTCUT_TEXTS)
     )
+    model_repo: str = ""
     version: int = SETTINGS_VERSION
 
     @classmethod
@@ -110,7 +111,14 @@ def _settings_from_mapping(data: Mapping[str, object], *, source: str) -> Settin
     version = data.get("version", SETTINGS_VERSION)
     if not isinstance(version, int):
         version = SETTINGS_VERSION
-    return Settings(shortcuts=shortcut_map_to_texts(validated), version=version)
+    model_repo = data.get("model_repo", "")
+    if not isinstance(model_repo, str):
+        raise SettingsError(f"{source}: 'model_repo' must be a string.")
+    return Settings(
+        shortcuts=shortcut_map_to_texts(validated),
+        model_repo=model_repo.strip(),
+        version=version,
+    )
 
 
 def load_settings(
@@ -155,6 +163,7 @@ def validate_settings(settings: Settings) -> Settings:
     validated = validate_shortcut_map(settings.shortcuts, fill_defaults=True)
     return Settings(
         shortcuts=shortcut_map_to_texts(validated),
+        model_repo=settings.model_repo.strip(),
         version=settings.version if isinstance(settings.version, int) else SETTINGS_VERSION,
     )
 
@@ -171,6 +180,7 @@ def save_settings(
     payload = {
         "version": normalized.version,
         "shortcuts": dict(normalized.shortcuts),
+        "model_repo": normalized.model_repo,
     }
     encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     resolved.parent.mkdir(parents=True, exist_ok=True)
