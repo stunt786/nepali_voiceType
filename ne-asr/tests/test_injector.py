@@ -50,6 +50,7 @@ class FakeClient:
         on_stop: Any | None = None,
     ) -> None:
         self.calls: list[tuple[dict[str, Any], float]] = []
+        self.requests: list[dict[str, Any]] = []
         self.record_error = record_error
         self.stop_error = stop_error
         self.transcript = transcript
@@ -75,6 +76,11 @@ class FakeClient:
                 "duration_ms": 1000,
             }
         raise AssertionError(f"unexpected command {cmd}")
+
+    def request(self, message, *, timeout=10.0, cancel_event=None):
+        """Non-blocking request used by the live-partial poller."""
+        self.requests.append(dict(message))
+        return {"ok": True, "partial": False}
 
 
 class FakeInjector:
@@ -142,6 +148,7 @@ def make_controller(
     clock=None,
     on_state=None,
     on_transcript=None,
+    on_partial=None,
 ):
     lines: list[str] = []
     fake_client = client or FakeClient()
@@ -156,6 +163,7 @@ def make_controller(
         clock=clock or time.monotonic,
         on_state=on_state,
         on_transcript=on_transcript,
+        on_partial=on_partial,
     )
     return controller, fake_client, fake_injector, lines
 
@@ -1010,3 +1018,171 @@ def test_ensure_daemon_reports_immediate_exit_with_log_tail(tmp_path: Path) -> N
     assert "exited immediately (code 7)" in message
     assert "Address already in use" in message
     assert "scripts/run_daemon.sh" in message
+
+
+# ---------------------------------------------------------------------------
+# Live (partial) transcript polling
+# ---------------------------------------------------------------------------
+
+
+def _fast_partial_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Speed the poll interval up so partial tests run in milliseconds."""
+    from ne_asr import injector as injector_module
+
+    monkeypatch.setattr(injector_module, "PARTIAL_POLL_INTERVAL_S", 0.03)
+
+
+def test_partial_polling_delivers_live_transcripts_while_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fast_partial_polling(monkeypatch)
+
+    class PartialClient(FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.partial_requests = 0
+            self.sequence = [
+                {
+                    "ok": True,
+                    "partial": True,
+                    "text": "नमस्ते",
+                    "language": "ne",
+                    "duration_ms": 800,
+                },
+                {
+                    "ok": True,
+                    "partial": True,
+                    "text": "नमस्ते लाइभ",
+                    "language": "ne",
+                    "duration_ms": 1600,
+                },
+            ]
+
+        def request(self, message, *, timeout=10.0, cancel_event=None):
+            assert message["cmd"] == protocol.CMD_RECORD_PARTIAL
+            self.partial_requests += 1
+            if self.sequence:
+                return dict(self.sequence.pop(0))
+            return {"ok": True, "partial": False}
+
+    partials: list[tuple[str, str, int]] = []
+    controller, client, injector, _lines = make_controller(
+        client=PartialClient(),
+        on_partial=lambda text, lang, duration: partials.append(
+            (text, lang, duration)
+        ),
+    )
+    controller.start()
+    controller.on_press()
+    drain(controller)
+    assert controller.state == STATE_RECORDING
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and len(partials) < 2:
+        time.sleep(0.02)
+    assert partials[0] == ("नमस्ते", "ne", 800)
+    assert partials[1] == ("नमस्ते लाइभ", "ne", 1600)
+
+    controller.on_release()
+    drain(controller)
+    assert controller.state == STATE_IDLE
+    assert injector.injected == ["नमस्ते hello"]
+
+    # Polling stops with the recording: no further record_partial requests.
+    requests_at_stop = client.partial_requests  # type: ignore[attr-defined]
+    time.sleep(0.15)
+    assert client.partial_requests == requests_at_stop  # type: ignore[attr-defined]
+    controller.stop()
+
+
+def test_partial_polling_stops_when_daemon_lacks_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fast_partial_polling(monkeypatch)
+
+    class OldDaemonClient(FakeClient):
+        def request(self, message, *, timeout=10.0, cancel_event=None):
+            return {
+                "ok": False,
+                "error": "unknown_command",
+                "message": "no record_partial here",
+            }
+
+    partials: list[Any] = []
+    controller, _client, injector, lines = make_controller(
+        client=OldDaemonClient(),
+        on_partial=lambda *args: partials.append(args),
+    )
+    controller.start()
+    controller.on_press()
+    drain(controller)
+    assert controller.state == STATE_RECORDING
+    time.sleep(0.2)  # several poll attempts against an "old" daemon
+
+    controller.on_release()
+    drain(controller)
+    assert controller.state == STATE_IDLE
+    assert partials == []
+    assert injector.injected == ["नमस्ते hello"]
+    # Losing live-preview support never breaks dictation itself.
+    assert controller.state == STATE_IDLE
+    controller.stop()
+
+
+def test_no_partial_polling_without_a_consumer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fast_partial_polling(monkeypatch)
+    controller, client, injector, _lines = make_controller()
+    controller.start()
+    controller.on_press()
+    drain(controller)
+    assert controller.state == STATE_RECORDING
+    time.sleep(0.15)
+
+    controller.on_release()
+    drain(controller)
+    assert controller.state == STATE_IDLE
+    # No on_partial callback -> the controller never polls record_partial.
+    assert client.requests == []
+    assert injector.injected == ["नमस्ते hello"]
+    controller.stop()
+
+
+def test_partial_callback_exceptions_do_not_break_dictation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fast_partial_polling(monkeypatch)
+
+    def broken_partial(*_args: Any) -> None:
+        raise RuntimeError("UI exploded")
+
+    partial_calls = {"count": 0}
+
+    class CountingClient(FakeClient):
+        def request(self, message, *, timeout=10.0, cancel_event=None):
+            partial_calls["count"] += 1
+            return {
+                "ok": True,
+                "partial": True,
+                "text": "लाइभ",
+                "language": "ne",
+                "duration_ms": 500,
+            }
+
+    controller, _client, injector, _lines = make_controller(
+        client=CountingClient(), on_partial=broken_partial
+    )
+    controller.start()
+    controller.on_press()
+    drain(controller)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and partial_calls["count"] == 0:
+        time.sleep(0.02)
+    assert partial_calls["count"] > 0
+
+    controller.on_release()
+    drain(controller)
+    assert controller.state == STATE_IDLE
+    assert injector.injected == ["नमस्ते hello"]
+    controller.stop()

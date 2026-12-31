@@ -5,8 +5,12 @@ The window provides:
 * **Enable Microphone Access** — probes the default input device through
   PortAudio/PipeWire, reports the captured level, and points at GNOME privacy
   settings when microphone access is disabled or unavailable.
-* **Start Listening / Stop Listening** — controls the asr-daemon directly and
-  shows the latest transcript. Global shortcuts do the same from any app.
+* **Start Listening / Stop Listening** — controls the asr-daemon directly,
+  shows the realtime (partial) transcript while you speak and the final
+  transcript afterwards. Global shortcuts insert the transcript into the
+  focused app from anywhere.
+* **Floating listening HUD** — a small overlay with a pulsing dot and the
+  live transcript while recording (see :mod:`ne_asr.hud`).
 * **Global shortcuts** — change push-to-talk, toggle listening, start
   listening and stop listening bindings with a key-capture dialog; settings
   are stored in ``~/.config/ne-asr/settings.json`` and applied live.
@@ -40,6 +44,7 @@ from ne_asr.audio import (
     probe_microphone,
 )
 from ne_asr.config import ConfigError, server_port
+from ne_asr.hud import ListeningHUD
 from ne_asr.hotkey import (
     HotkeyError,
     create_action_listener,
@@ -463,6 +468,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         listener_builder: Callable[..., Any] = create_action_listener,
         auto_start: bool = True,
         client_factory: Callable[[int], Any] | None = None,
+        hud_enabled: bool | None = None,
     ) -> None:
         super().__init__(application=app)
         self.set_title("ne-asr — Nepali/English Dictation")
@@ -479,6 +485,9 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         self._privacy_fn = privacy_fn
         self._listener_builder = listener_builder
         self._client_factory = client_factory
+        self._hud_enabled = (
+            config.hud_enabled() if hud_enabled is None else bool(hud_enabled)
+        )
 
         self._closing = False
         self._worker_thread: threading.Thread | None = None
@@ -493,6 +502,10 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         self._state = STATE_IDLE
         self._capture_dialog: _ShortcutCaptureDialog | None = None
         self._last_transcript = ""
+        self._last_partial = ""
+        self._hud: ListeningHUD | None = None
+        if self._hud_enabled and Gtk is not None:
+            self._hud = ListeningHUD()
         self._signal_received = False
 
         self._settings = Settings.defaults()
@@ -560,6 +573,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
     @staticmethod
     def _make_card() -> tuple[Any, Any]:
         frame = Gtk.Frame()
+        frame.add_css_class("card")
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         body.add_css_class("card-body")
         frame.set_child(body)
@@ -567,16 +581,25 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
 
     def _build_ui(self) -> None:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        root.set_margin_top(18)
-        root.set_margin_bottom(18)
-        root.set_margin_start(20)
-        root.set_margin_end(20)
+        root.add_css_class("app-root")
+        root.set_margin_top(20)
+        root.set_margin_bottom(20)
+        root.set_margin_start(22)
+        root.set_margin_end(22)
 
         # Header + state.
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         title = self._label("ne-asr Dictation", "app-title")
         title.set_hexpand(True)
-        header.append(title)
+        heading.append(title)
+        heading.append(
+            self._label(
+                "Offline Nepali/English dictation · live text as you speak",
+                "app-subtitle",
+            )
+        )
+        header.append(heading)
         self.status_pill = Gtk.Label(label="Idle")
         self.status_pill.add_css_class("status-pill")
         self.status_pill.add_css_class("status-idle")
@@ -636,15 +659,33 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         self.stop_button.connect("clicked", self._on_stop_clicked)
         listen_buttons.append(self.stop_button)
         listen_body.append(listen_buttons)
+
+        # Realtime (partial) transcript shown while the user is still speaking.
+        partial_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        partial_title = self._label("Live", "live-badge")
+        partial_header.append(partial_title)
+        partial_hint = self._label(
+            "updates while you speak", "muted"
+        )
+        partial_header.append(partial_hint)
+        listen_body.append(partial_header)
+        self.partial_label = self._label(
+            "Live transcript appears here while you speak.", "partial-text", wrap=True
+        )
+        self.partial_label.add_css_class("partial-empty")
+        self.partial_label.set_selectable(False)
+        listen_body.append(self.partial_label)
+
         listen_body.append(
             self._label(
                 "Start Listening records from the default microphone until you "
                 "click Stop Listening or press your Stop listening / Toggle "
-                "listening shortcut. Clicking Stop Listening shows the transcript "
-                "here (and keeps it on the Copy button) without inserting it into "
-                "another window. To insert dictation into an app, focus that app "
-                "and use a global shortcut: hold Push-to-talk, or start/stop with "
-                "your shortcuts.",
+                "listening shortcut. The final transcript appears below (and "
+                "stays on the Copy button) without being inserted into another "
+                "window. To insert dictation into an app, focus that app and "
+                "use a global shortcut: hold Push-to-talk, or start/stop with "
+                "your shortcuts — the text lands at the caret in word "
+                "processors, browsers and editors.",
                 "muted",
                 wrap=True,
             )
@@ -782,23 +823,82 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
 
     def _install_css(self) -> None:
         css = b"""
-        .app-title { font-size: 21px; font-weight: 700; }
-        .section-title { font-size: 15px; font-weight: 700; }
-        .muted { opacity: 0.72; font-size: 12px; }
-        .binding { font-weight: 700; }
-        .shortcut-action { font-weight: 500; }
-        .card-body { padding: 14px; }
-        .listen-button { padding: 11px 16px; font-weight: 700; font-size: 15px; }
-        .status-pill { border-radius: 999px; padding: 4px 14px; font-weight: 700; }
-        .status-idle { background-color: #d6e8ff; color: #0b3d75; }
-        .status-recording { background-color: #ffd9d9; color: #8a0f0f; }
-        .status-transcribing { background-color: #ffe8c2; color: #7a4a00; }
-        .status-error { background-color: #f3d4f5; color: #6b0f73; }
-        .transcript { font-size: 15px; }
-        .activity { font-size: 11px; }
-        .error-text { color: #b00020; }
-        .ok-text { color: #177a2b; }
+        window { background-color: #eef1f6; }
+        .app-root { background-color: #eef1f6; }
+        .app-title { font-size: 22px; font-weight: 800; color: #0f172a; }
+        .app-subtitle { font-size: 12px; color: #64748b; }
+        .section-title { font-size: 14px; font-weight: 700; color: #1e293b; }
+        .muted { color: #64748b; font-size: 12px; }
+        .binding { font-weight: 700; color: #0f172a; }
+        .shortcut-action { font-weight: 600; color: #334155; }
+
+        frame { background-color: transparent; border: none; }
+        .card-body {
+          background-color: #ffffff;
+          border: 1px solid #e2e8f0;
+          border-radius: 16px;
+          padding: 16px 18px;
+          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.07);
+        }
+
+        button { border-radius: 10px; padding: 7px 13px; font-weight: 600; }
+        button:disabled { opacity: 0.55; }
+        .listen-button {
+          padding: 12px 18px;
+          font-weight: 700;
+          font-size: 15px;
+          border-radius: 12px;
+        }
+
+        .status-pill {
+          border-radius: 999px;
+          padding: 5px 16px;
+          font-weight: 700;
+          font-size: 13px;
+          border: 1px solid transparent;
+        }
+        .status-idle { background-color: #dbeafe; color: #1d4ed8; border-color: #bfdbfe; }
+        .status-recording { background-color: #fee2e2; color: #b91c1c; border-color: #fecaca; }
+        .status-transcribing { background-color: #fef3c7; color: #b45309; border-color: #fde68a; }
+        .status-error { background-color: #f3e8ff; color: #7e22ce; border-color: #e9d5ff; }
+
+        .live-badge {
+          font-size: 11px;
+          font-weight: 800;
+          color: #ffffff;
+          background-color: #2563eb;
+          border-radius: 999px;
+          padding: 2px 10px;
+        }
+        .partial-text {
+          font-size: 15px;
+          color: #0f172a;
+          background-color: #eff6ff;
+          border: 1px solid #bfdbfe;
+          border-radius: 12px;
+          padding: 10px 14px;
+        }
+        .partial-empty {
+          background-color: #f8fafc;
+          border-color: #e2e8f0;
+          color: #94a3b8;
+          font-style: italic;
+        }
+
+        .transcript { font-size: 16px; color: #0f172a; }
+        .activity { font-size: 11px; color: #475569; }
+        .error-text { color: #b91c1c; }
+        .ok-text { color: #15803d; }
         .capture-preview { font-size: 16px; font-weight: 700; padding: 10px 0; }
+
+        scrollbar { background-color: transparent; }
+        scrollbar slider {
+          background-color: #cbd5e1;
+          border-radius: 999px;
+          min-width: 8px;
+          min-height: 8px;
+        }
+        scrollbar slider:hover { background-color: #94a3b8; }
         """
         provider = Gtk.CssProvider()
         with contextlib.suppress(Exception):
@@ -888,6 +988,7 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
                 out=self._on_worker_line,
                 on_state=self._on_worker_state,
                 on_transcript=self._on_worker_transcript,
+                on_partial=self._on_worker_partial,
             )
             self._controller = controller
             controller.start(strict_hotkey=False)
@@ -935,6 +1036,11 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         self, text: str, language: str, duration_ms: int
     ) -> None:
         self._post(self._apply_transcript, text, language, duration_ms)
+
+    def _on_worker_partial(
+        self, text: str, language: str, duration_ms: int
+    ) -> None:
+        self._post(self._apply_partial, text, language, duration_ms)
 
     # -- UI update helpers ---------------------------------------------------
 
@@ -990,7 +1096,54 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             STATE_ERROR: "Something went wrong; see Activity.",
         }
         self.status_detail_label.set_text(message or detail_defaults.get(state, state))
+        self._update_hud(state)
         self._refresh_controls()
+
+    def _update_hud(self, state: str) -> None:
+        """Show the floating HUD while recording; hide it (returning focus) otherwise."""
+        if state == STATE_RECORDING:
+            # Reset the live line for a new recording, whether or not the
+            # floating HUD is enabled.
+            self._last_partial = ""
+            self._set_partial_placeholder(recording=True)
+        if self._hud is None:
+            return
+        try:
+            if state == STATE_RECORDING:
+                self._hud.show()
+            else:
+                # Hide as soon as recording ends: focus must be back in the
+                # target app seconds before the transcript is pasted into it.
+                self._hud.hide()
+        except Exception:  # noqa: BLE001 - the HUD must never break the panel
+            LOGGER.debug("HUD state update failed", exc_info=True)
+
+    def _set_partial_placeholder(self, *, recording: bool) -> None:
+        if self.partial_label is None:
+            return
+        text = (
+            "Listening… live words appear here as you speak."
+            if recording
+            else "Live transcript appears here while you speak."
+        )
+        self.partial_label.set_text(text)
+        self.partial_label.remove_css_class("partial-live")
+        self.partial_label.add_css_class("partial-empty")
+
+    def _apply_partial(self, text: str, language: str, duration_ms: int) -> None:
+        """Show a realtime transcript update while the user is still speaking."""
+        if self._closing:
+            return
+        display = (text or "").strip()
+        self._last_partial = display
+        if not display:
+            return
+        if self.partial_label is not None:
+            self.partial_label.set_text(display)
+            self.partial_label.remove_css_class("partial-empty")
+            self.partial_label.add_css_class("partial-live")
+        if self._hud is not None and self._hud.visible:
+            self._hud.set_partial(display)
 
     def _apply_transcript(
         self, text: str, language: str, duration_ms: int
@@ -998,6 +1151,8 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
         if self._closing:
             return
         self._last_transcript = text
+        self._last_partial = ""
+        self._set_partial_placeholder(recording=False)
         buffer = self.transcript_view.get_buffer()
         if text.strip():
             buffer.set_text(text)
@@ -1432,6 +1587,10 @@ class DictationWindow(Gtk.ApplicationWindow if Gtk is not None else object):  # 
             dialog, self._capture_dialog = self._capture_dialog, None
             with contextlib.suppress(Exception):
                 dialog.cancel()
+        if self._hud is not None:
+            hud, self._hud = self._hud, None
+            with contextlib.suppress(Exception):
+                hud.destroy()
         self.start_button.set_sensitive(False)
         self.stop_button.set_sensitive(False)
         self.status_detail_label.set_text("Shutting down…")
@@ -1474,6 +1633,7 @@ class NEASRApplication(Gtk.Application if Gtk is not None else object):  # type:
         listener_builder: Callable[..., Any] = create_action_listener,
         auto_start: bool = True,
         client_factory: Callable[[int], Any] | None = None,
+        hud_enabled: bool | None = None,
     ) -> None:
         super().__init__(
             application_id="dev.neasr.Dictation",
@@ -1490,6 +1650,7 @@ class NEASRApplication(Gtk.Application if Gtk is not None else object):  # type:
             "listener_builder": listener_builder,
             "auto_start": auto_start,
             "client_factory": client_factory,
+            "hud_enabled": hud_enabled,
         }
         self.window: DictationWindow | None = None
         self._signal_flag = False

@@ -13,8 +13,10 @@ from ne_asr.protocol import (
     ProtocolError,
     encode_message,
     error_response,
+    no_partial_response,
     ok_response,
     parse_request,
+    partial_response,
     transcript_response,
     validate_language_label,
 )
@@ -146,3 +148,38 @@ def test_empty_transcript_is_allowed_with_default_language() -> None:
         "language": "ne",
         "duration_ms": 0,
     }
+
+
+def test_record_partial_is_a_documented_command() -> None:
+    assert protocol.CMD_RECORD_PARTIAL in VALID_COMMANDS
+    assert parse_request('{"cmd":"record_partial"}') == {
+        "cmd": "record_partial"
+    }
+
+
+def test_partial_response_shape_and_validation() -> None:
+    response = partial_response("नमस्ते", "ne", 1500, inference_s=2.3456)
+    assert response == {
+        "ok": True,
+        "text": "नमस्ते",
+        "language": "ne",
+        "duration_ms": 1500,
+        "partial": True,
+        "inference_s": 2.346,
+    }
+    # Inference time defaults to 0 and is informational only.
+    assert partial_response("x", "en", 10)["inference_s"] == 0.0
+
+    with pytest.raises(ValueError):
+        partial_response("x", "nepali", 10)
+    with pytest.raises(ValueError):
+        partial_response("x", "ne", -1)
+    with pytest.raises(TypeError):
+        partial_response("x", "ne", True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        partial_response("x", "ne", 10, inference_s="fast")  # type: ignore[arg-type]
+
+
+def test_no_partial_response_shape() -> None:
+    assert no_partial_response() == {"ok": True, "partial": False}
+    assert "text" not in no_partial_response()

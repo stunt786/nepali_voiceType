@@ -34,6 +34,17 @@ ENV_CACHE_DIR = "NE_ASR_CACHE_DIR"
 ENV_OFFLINE = "NE_ASR_OFFLINE"
 ENV_HOTKEY = "NE_ASR_HOTKEY"
 
+# Live (realtime) partial transcripts shown while the user is still speaking.
+ENV_PARTIALS = "NE_ASR_PARTIALS"
+ENV_PARTIAL_INTERVAL = "NE_ASR_PARTIAL_INTERVAL"
+ENV_PARTIAL_MAX_S = "NE_ASR_PARTIAL_MAX_S"
+ENV_PARTIAL_MODEL_PATH = "NE_ASR_PARTIAL_MODEL_PATH"
+ENV_PARTIAL_MODEL_REPOS = "NE_ASR_PARTIAL_MODEL_REPOS"
+
+# Desktop HUD / dictation panel preferences.
+ENV_HUD = "NE_ASR_HUD"
+ENV_INSERT = "NE_ASR_INSERT"
+
 #: Preferred model first, then medium/small Nepali CT2 fallbacks that ship a
 #: complete ``tokenizer.json`` (required for offline faster-whisper loading).
 PREFERRED_MODEL_REPO = "DontHash/neptrans-v4-ct2"
@@ -309,3 +320,148 @@ def resolve_model(
         "(containing model.bin and tokenizer.json).\n"
         "  - Or set NE_ASR_MODEL_REPOS to a comma-separated list of Hugging Face repos."
     )
+
+
+# ---------------------------------------------------------------------------
+# Live partial transcripts (realtime text while speaking)
+# ---------------------------------------------------------------------------
+
+#: Seconds between two live transcription passes while recording.
+DEFAULT_PARTIAL_INTERVAL_S = 1.5
+#: Never run a live pass over more audio than this (bounds how long the final
+#: transcription has to wait for an in-flight pass).
+DEFAULT_PARTIAL_MAX_S = 15.0
+#: Fast model used for the live preview. It is only used when it is already
+#: present in the local cache -- partials never trigger a network download.
+PREFERRED_PARTIAL_MODEL_REPOS: tuple[str, ...] = (
+    "sparshrestha/finetuned-whisper-small-nepali-ct2",
+)
+
+
+def partials_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Live partial transcripts (default on). ``NE_ASR_PARTIALS=0`` disables."""
+    env_map = os.environ if env is None else env
+    raw = env_map.get(ENV_PARTIALS)
+    return True if raw is None else _is_truthy(raw)
+
+
+def hud_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Floating listening HUD (default on). ``NE_ASR_HUD=0`` disables."""
+    env_map = os.environ if env is None else env
+    raw = env_map.get(ENV_HUD)
+    return True if raw is None else _is_truthy(raw)
+
+
+def insert_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Insert dictation into the focused app (default on). ``NE_ASR_INSERT=0``
+    makes Stop show the transcript in the panel only."""
+    env_map = os.environ if env is None else env
+    raw = env_map.get(ENV_INSERT)
+    return True if raw is None else _is_truthy(raw)
+
+
+def _float_setting(
+    raw: str | None, *, default: float, low: float, high: float, name: str
+) -> float:
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except ValueError:
+        LOGGER.warning("Ignoring invalid %s=%r; using %s", name, text, default)
+        return default
+    if not low <= value <= high:
+        LOGGER.warning("%s=%s outside [%s, %s]; clamping", name, value, low, high)
+        return min(high, max(low, value))
+    return value
+
+
+def partial_interval_seconds(env: Mapping[str, str] | None = None) -> float:
+    """Seconds between live transcription passes (default 1.5, range 0.2-30)."""
+    env_map = os.environ if env is None else env
+    return _float_setting(
+        env_map.get(ENV_PARTIAL_INTERVAL),
+        default=DEFAULT_PARTIAL_INTERVAL_S,
+        low=0.2,
+        high=30.0,
+        name=ENV_PARTIAL_INTERVAL,
+    )
+
+
+def partial_max_seconds(env: Mapping[str, str] | None = None) -> float:
+    """Upper bound of audio transcribed by one live pass (default 15 s)."""
+    env_map = os.environ if env is None else env
+    return _float_setting(
+        env_map.get(ENV_PARTIAL_MAX_S),
+        default=DEFAULT_PARTIAL_MAX_S,
+        low=1.0,
+        high=120.0,
+        name=ENV_PARTIAL_MAX_S,
+    )
+
+
+def configured_partial_model_repos(
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Ordered repo list for the live-preview model (cached models only)."""
+    env_map = os.environ if env is None else env
+    raw = env_map.get(ENV_PARTIAL_MODEL_REPOS)
+    if raw:
+        repos = tuple(part.strip() for part in raw.split(",") if part.strip())
+        if repos:
+            return repos
+    return PREFERRED_PARTIAL_MODEL_REPOS
+
+
+def _local_only_downloader(repo_id: str, cache_dir: Path, _offline: bool) -> str:
+    """Serve a partial model from the cache; never touch the network."""
+    return _download_snapshot(repo_id, cache_dir, True)
+
+
+def resolve_partial_model(
+    *,
+    cache_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    downloader: Downloader | None = None,
+) -> ModelResolution | None:
+    """Resolve a fast local model for live partial transcripts, or ``None``.
+
+    Returns ``None`` (instead of raising) whenever no *already cached* model
+    is available, so callers can fall back to the primary transcription model.
+    ``NE_ASR_MODEL_PATH``/``NE_ASR_MODEL_REPOS`` are intentionally ignored:
+    those describe the final-accuracy model, not the live preview one.
+    """
+    env_map = dict(os.environ if env is None else env)
+    log = LOGGER
+
+    env_map.pop(ENV_MODEL_PATH, None)
+    env_map.pop(ENV_MODEL_REPOS, None)
+    explicit = (env_map.get(ENV_PARTIAL_MODEL_PATH) or "").strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        try:
+            _validate_model_dir(path, context=f"{ENV_PARTIAL_MODEL_PATH}={explicit!r}")
+        except ModelResolutionError as exc:
+            log.warning("Live-partial model unusable: %s", exc)
+            return None
+        return ModelResolution(path=path.resolve(), source="env")
+
+    repos = configured_partial_model_repos(env_map)
+    if not repos:
+        return None
+    try:
+        resolution = resolve_model(
+            repos=repos,
+            env=env_map,
+            cache_dir=cache_dir,
+            downloader=downloader or _local_only_downloader,
+            logger=log,
+        )
+    except ModelResolutionError as exc:
+        log.info("No cached live-partial model; using the primary model: %s", exc)
+        return None
+    log.info(
+        "Live partial transcripts use model %s", resolution.repo_id or resolution.path
+    )
+    return resolution

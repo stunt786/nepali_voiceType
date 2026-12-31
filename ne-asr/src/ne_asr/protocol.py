@@ -13,6 +13,11 @@ Requests
     -> ``{"ok": true}``
 ``{"cmd": "record_stop"}``
     -> ``{"ok": true, "text": "...", "language": "ne|en|mixed", "duration_ms": N}``
+``{"cmd": "record_partial"}``
+    -> ``{"ok": true, "partial": true, "text": "...", "language": "ne|en|mixed", "duration_ms": N}``
+    while a recording is in progress and a live pass has finished, otherwise
+    ``{"ok": true, "partial": false}``. This is how the UI shows realtime
+    transcript updates while the user is still speaking.
 ``{"cmd": "shutdown"}``
     -> ``{"ok": true, "shutting_down": true}`` then the daemon exits.
 
@@ -34,9 +39,10 @@ MAX_LINE_BYTES = 64 * 1024
 CMD_PING = "ping"
 CMD_RECORD_START = "record_start"
 CMD_RECORD_STOP = "record_stop"
+CMD_RECORD_PARTIAL = "record_partial"
 CMD_SHUTDOWN = "shutdown"
 VALID_COMMANDS: frozenset[str] = frozenset(
-    {CMD_PING, CMD_RECORD_START, CMD_RECORD_STOP, CMD_SHUTDOWN}
+    {CMD_PING, CMD_RECORD_START, CMD_RECORD_STOP, CMD_RECORD_PARTIAL, CMD_SHUTDOWN}
 )
 
 LANGUAGE_LABELS: frozenset[str] = frozenset({"ne", "en", "mixed"})
@@ -153,3 +159,24 @@ def transcript_response(
         "language": language,
         "duration_ms": duration_ms,
     }
+
+
+def partial_response(
+    text: str, language: str, duration_ms: int, *, inference_s: float = 0.0
+) -> dict[str, Any]:
+    """Build a ``record_partial`` response holding a live transcript preview.
+
+    Same field validation as :func:`transcript_response`; ``inference_s`` is
+    the wall-clock time the live pass took (informational only).
+    """
+    response = transcript_response(text, language, duration_ms)
+    response["partial"] = True
+    if isinstance(inference_s, bool) or not isinstance(inference_s, (int, float)):
+        raise TypeError("inference_s must be a number")
+    response["inference_s"] = round(float(inference_s), 3)
+    return response
+
+
+def no_partial_response() -> dict[str, Any]:
+    """Build a ``record_partial`` response with nothing to show yet."""
+    return {"ok": True, "partial": False}

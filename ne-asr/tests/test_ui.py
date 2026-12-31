@@ -60,6 +60,8 @@ class FakeDaemonClient:
         self.language = language
         self.duration_ms = duration_ms
         self.calls: list[dict[str, Any]] = []
+        self.partial_calls: list[dict[str, Any]] = []
+        self.partial_response: dict[str, Any] = {"ok": True, "partial": False}
         self.shutdown_calls: list[float] = []
 
     def request_ok(self, message, *, timeout=10.0, cancel_event=None):
@@ -77,6 +79,12 @@ class FakeDaemonClient:
         raise AssertionError(f"unexpected daemon command {cmd!r}")
 
     def request(self, message, *, timeout=10.0, cancel_event=None):
+        cmd = message.get("cmd")
+        if cmd == protocol.CMD_RECORD_PARTIAL:
+            # Live-transcript polls are tracked separately so assertions about
+            # the record_start/record_stop flow stay deterministic.
+            self.partial_calls.append(dict(message))
+            return dict(self.partial_response)
         self.calls.append(dict(message))
         return {"ok": True}
 
@@ -238,6 +246,9 @@ def make_window(gtk_app, tmp_path: Path, gtk_display_available):
             "listener_builder": make_listener_builder(),
             "auto_start": False,
             "client_factory": FakeDaemonClient,
+            # Keep the floating HUD out of ordinary UI tests so they never
+            # flash a real window (or steal focus) on the developer's desktop.
+            "hud_enabled": False,
         }
         options.update(overrides)
         window = ui.DictationWindow(gtk_app, **options)
@@ -1310,3 +1321,135 @@ def test_ui_main_port_validation_and_gtk_error(monkeypatch, capsys) -> None:
     assert "needs GTK4 Python bindings" in err
     assert "python3-gi gir1.2-gtk-4.0" in err
     assert "scripts/run_ui.sh" in err
+
+
+# ---------------------------------------------------------------------------
+# Realtime (partial) transcript and floating listening HUD
+# ---------------------------------------------------------------------------
+
+
+class FakeHUD:
+    """Stand-in for :class:`ne_asr.hud.ListeningHUD` (no real window)."""
+
+    def __init__(self) -> None:
+        self.visible = False
+        self.show_count = 0
+        self.hide_count = 0
+        self.statuses: list[str] = []
+        self.partials: list[str] = []
+        self.destroyed = False
+
+    def show(self, *, status: str = "Listening…") -> None:
+        self.visible = True
+        self.show_count += 1
+        self.statuses.append(status)
+
+    def hide(self) -> None:
+        self.visible = False
+        self.hide_count += 1
+
+    def set_status(self, text: str) -> None:
+        self.statuses.append(text)
+
+    def set_partial(self, text: str) -> None:
+        self.partials.append(text)
+
+    def destroy(self) -> None:
+        self.destroyed = True
+        self.visible = False
+
+
+def test_partial_transcript_updates_live_label_and_resets(make_window) -> None:
+    make, _settings_path = make_window
+    window = make()
+    window.present()
+    start_backend(window)
+    enable_mic(window)
+
+    # Idle placeholder before any recording.
+    assert "Live transcript appears here" in window.partial_label.get_text()
+    assert "partial-empty" in window.partial_label.get_css_classes()
+
+    window._on_start_clicked()
+    assert pump(lambda: window._state == STATE_RECORDING)
+    # While recording, the placeholder invites the first live words.
+    assert "Listening" in window.partial_label.get_text()
+
+    window._apply_partial("नमस्ते लाइभ पाठ", "ne", 1500)
+    assert window.partial_label.get_text() == "नमस्ते लाइभ पाठ"
+    assert "partial-live" in window.partial_label.get_css_classes()
+    assert "partial-empty" not in window.partial_label.get_css_classes()
+    assert window._last_partial == "नमस्ते लाइभ पाठ"
+
+    window._on_stop_clicked()
+    assert pump(
+        lambda: window._state == STATE_IDLE and window._last_transcript
+    )
+    assert text_of(window.transcript_view) == "नमस्ते hello"
+    # The final transcript replaces the live line and clears its state.
+    assert "Live transcript appears here" in window.partial_label.get_text()
+    assert window._last_partial == ""
+
+    close_window(window)
+
+
+def test_hud_shows_while_recording_and_hides_on_stop(make_window) -> None:
+    make, _settings_path = make_window
+    window = make()
+    window.present()
+    start_backend(window)
+    enable_mic(window)
+    fake_hud = FakeHUD()
+    window._hud = fake_hud
+
+    window._on_start_clicked()
+    assert pump(lambda: window._state == STATE_RECORDING)
+    assert fake_hud.visible
+    assert fake_hud.show_count == 1
+
+    window._apply_partial("लाइभ पाठ", "ne", 900)
+    assert fake_hud.partials == ["लाइभ पाठ"]
+
+    window._on_stop_clicked()
+    assert pump(
+        lambda: window._state == STATE_IDLE and window._last_transcript
+    )
+    # The HUD is hidden the moment recording ends, returning focus to the
+    # target app long before the transcript is pasted into it.
+    assert not fake_hud.visible
+    assert fake_hud.hide_count >= 1
+
+    close_window(window)
+    assert fake_hud.destroyed
+
+
+def test_window_creates_hud_object_when_enabled(make_window) -> None:
+    make, _settings_path = make_window
+    window = make(hud_enabled=True)
+    assert window._hud is not None
+    assert window._hud.available
+    window.present()
+    close_window(window)
+    # Closing the panel destroys the overlay (window itself is lazy).
+    assert window._hud is None or not window._hud.available
+
+
+def test_real_hud_maps_updates_and_hides(gtk_display_available) -> None:
+    hud = ui.ListeningHUD()
+    assert hud.available
+    assert not hud.visible
+    hud.show()
+    assert hud.visible
+    hud.set_partial("नमस्ते जीवित")
+    assert hud._partial_label is not None
+    assert hud._partial_label.get_text() == "नमस्ते जीवित"
+    hud.set_partial("   ")
+    assert "live text appears here" in hud._partial_label.get_text()
+    hud.hide()
+    assert not hud.visible
+    # Re-showing after hide reuses the same window.
+    hud.show()
+    assert hud.visible
+    hud.destroy()
+    assert not hud.available
+    assert not hud.visible

@@ -63,6 +63,9 @@ RECORD_STOP_TIMEOUT_S = 180.0
 SHUTDOWN_TIMEOUT_S = 2.0
 DAEMON_STARTUP_TIMEOUT_S = 10.0
 ERROR_STATE_DISPLAY_S = 3.0
+#: How often the controller polls the daemon for a fresh live transcript.
+PARTIAL_POLL_INTERVAL_S = 0.75
+PARTIAL_POLL_TIMEOUT_S = 3.0
 
 ListenerFactory = Callable[
     [Callable[[], None], Callable[[], None]], HotkeyListener
@@ -323,6 +326,7 @@ class InjectorController:
         clock: Callable[[], float] = time.monotonic,
         on_state: Callable[[str, str], None] | None = None,
         on_transcript: Callable[[str, str, int], None] | None = None,
+        on_partial: Callable[[str, str, int], None] | None = None,
     ) -> None:
         self._client = client
         self._injector = injector
@@ -343,10 +347,15 @@ class InjectorController:
         self._clock = clock
         self._on_state = on_state
         self._on_transcript = on_transcript
+        self._on_partial = on_partial
         self._events: queue.Queue[str] = queue.Queue()
         self._stop_event = threading.Event()
         self._error_until: float | None = None
         self._source: str | None = None
+        # Live-transcript polling while recording (started only when an
+        # ``on_partial`` consumer exists).
+        self._partial_stop = threading.Event()
+        self._partial_thread: threading.Thread | None = None
         self.state = STATE_IDLE
         self._started = False
 
@@ -398,6 +407,85 @@ class InjectorController:
             self._on_transcript(text, language, duration_ms)
         except Exception:  # noqa: BLE001
             LOGGER.debug("Transcript callback failed", exc_info=True)
+
+    def _notify_partial(
+        self, text: str, language: str, duration_ms: int
+    ) -> None:
+        # Drop stragglers that arrive after recording ended so a stale live
+        # pass can never overwrite the final transcript in the UI.
+        if self._on_partial is None or self.state != STATE_RECORDING:
+            return
+        try:
+            self._on_partial(text, language, duration_ms)
+        except Exception:  # noqa: BLE001
+            LOGGER.debug("Partial callback failed", exc_info=True)
+
+    # -- live partial transcript polling -------------------------------------
+
+    def _start_partial_poller(self) -> None:
+        """Poll the daemon for live transcript updates while recording."""
+        if self._on_partial is None or not config.partials_enabled():
+            return
+        thread = self._partial_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._partial_stop.clear()
+        thread = threading.Thread(
+            target=self._partial_worker, name="ne-asr-partial", daemon=True
+        )
+        self._partial_thread = thread
+        thread.start()
+
+    def _stop_partial_poller(self) -> None:
+        self._partial_stop.set()
+        thread, self._partial_thread = self._partial_thread, None
+        if (
+            thread is not None
+            and thread.is_alive()
+            and threading.current_thread() is not thread
+        ):
+            thread.join(timeout=2.0)
+
+    def _partial_worker(self) -> None:
+        while not self._partial_stop.wait(PARTIAL_POLL_INTERVAL_S):
+            if self._stop_event.is_set() or self.state != STATE_RECORDING:
+                return
+            try:
+                response = self._client.request(
+                    {"cmd": protocol.CMD_RECORD_PARTIAL},
+                    timeout=PARTIAL_POLL_TIMEOUT_S,
+                )
+            except DaemonClientError as exc:
+                LOGGER.debug("Live partial poll failed: %s", exc)
+                return
+            except Exception:  # noqa: BLE001 - never break dictation
+                LOGGER.debug("Live partial poll raised", exc_info=True)
+                return
+            if not isinstance(response, dict) or not response.get("ok"):
+                error = (
+                    response.get("error")
+                    if isinstance(response, dict)
+                    else "invalid response"
+                )
+                LOGGER.info(
+                    "Live partials unavailable (%s); realtime preview disabled",
+                    error or "unknown error",
+                )
+                return
+            if not response.get("partial"):
+                continue
+            text = response.get("text", "")
+            if not isinstance(text, str):
+                text = str(text)
+            if not text.strip():
+                continue
+            language = response.get("language", protocol.DEFAULT_LANGUAGE)
+            if not isinstance(language, str):
+                language = str(language)
+            duration_ms = response.get("duration_ms", 0)
+            if isinstance(duration_ms, bool) or not isinstance(duration_ms, int):
+                duration_ms = 0
+            self._notify_partial(text, language, duration_ms)
 
     def _set_idle(self, message: str = "") -> None:
         self.set_state(STATE_IDLE, message)
@@ -494,6 +582,7 @@ class InjectorController:
             return
         self._source = source
         self.set_state(STATE_RECORDING, message)
+        self._start_partial_poller()
 
     def handle_press(self) -> None:
         """Start push-to-talk recording (runs on the controller thread)."""
@@ -537,6 +626,7 @@ class InjectorController:
         if self.state != STATE_RECORDING:
             return
         self._source = None
+        self._stop_partial_poller()
         self.set_state(STATE_TRANSCRIBING, "waiting for transcript")
         try:
             response = self._client.request_ok(
@@ -789,6 +879,7 @@ class InjectorController:
     def stop(self) -> None:
         self._stop_event.set()
         self._events.put("stop")
+        self._stop_partial_poller()
         with self._listener_lock:
             self._stop_listener_locked()
         if self._tray is not None:

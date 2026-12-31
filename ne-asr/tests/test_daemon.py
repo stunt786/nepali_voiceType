@@ -412,3 +412,123 @@ def test_signal_style_request_shutdown_stops_server() -> None:
         assert daemon._server is None
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Live (partial) transcripts
+# ---------------------------------------------------------------------------
+
+
+class FakeSnapshotRecorder(FakeRecorder):
+    """Recorder that can expose live audio snapshots for partial passes."""
+
+    def snapshot(self) -> np.ndarray:
+        return np.asarray(self.audio, dtype=np.float32).copy()
+
+
+def test_record_partial_without_snapshot_or_recording_returns_no_partial() -> None:
+    async def scenario() -> None:
+        # FakeRecorder has no snapshot(): the daemon must never claim partials.
+        async with running_daemon() as (_daemon, port, _t, _r):
+            responses = await exchange(
+                port,
+                (
+                    b'{"cmd":"record_start"}\n'
+                    b'{"cmd":"record_partial"}\n'
+                    b'{"cmd":"record_stop"}\n'
+                    b'{"cmd":"record_partial"}\n'
+                ),
+                4,
+            )
+            assert responses[0] == {"ok": True}
+            assert responses[1] == {"ok": True, "partial": False}
+            assert responses[2]["ok"] is True
+            assert responses[3] == {"ok": True, "partial": False}
+
+    asyncio.run(scenario())
+
+
+def test_live_partials_are_computed_while_recording() -> None:
+    recorder = FakeSnapshotRecorder(audio=np.ones(16000, dtype=np.float32))  # 1 s
+    partial_engine = FakeTranscriber(
+        result=("नमस्ते लाइभ", {"language_label": "ne"})
+    )
+
+    async def scenario() -> None:
+        daemon = ASRDaemon(
+            port=0,
+            transcriber=FakeTranscriber(),
+            recorder_factory=lambda: recorder,
+            partial_transcriber=partial_engine,
+            partial_interval=0.05,
+            partial_max_seconds=5.0,
+        )
+        await daemon.start()
+        port = daemon.bound_port
+        assert port is not None and port > 0
+        try:
+            assert (await exchange(port, b'{"cmd":"record_start"}\n', 1)) == [
+                {"ok": True}
+            ]
+
+            # Poll until the first live pass lands (bounded wait).
+            partial_payload: dict[str, Any] | None = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                [response] = await exchange(port, b'{"cmd":"record_partial"}\n', 1)
+                if response.get("partial"):
+                    partial_payload = response
+                    break
+                await asyncio.sleep(0.05)
+            assert partial_payload is not None, "no live partial arrived"
+            assert partial_payload["text"] == "नमस्ते लाइभ"
+            assert partial_payload["language"] == "ne"
+            assert partial_payload["duration_ms"] == 1000  # 16000 samples @ 16 kHz
+            assert partial_payload["inference_s"] >= 0.0
+            # The fast model did the live pass; the final model has not run yet.
+            assert len(partial_engine.calls) >= 1
+            assert daemon._transcriber.calls == []
+
+            # Stopping runs the final transcription and clears the live preview.
+            [stop] = await exchange(port, b'{"cmd":"record_stop"}\n', 1)
+            assert stop["text"] == "नमस्ते hello"
+            assert stop["duration_ms"] == 1000  # 16000 samples @ 16 kHz
+            assert len(daemon._transcriber.calls) == 1
+            [after] = await exchange(port, b'{"cmd":"record_partial"}\n', 1)
+            assert after == {"ok": True, "partial": False}
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_partials_can_be_disabled_per_daemon() -> None:
+    recorder = FakeSnapshotRecorder(audio=np.ones(16000, dtype=np.float32))
+    partial_engine = FakeTranscriber(result=("should not run", {"language_label": "ne"}))
+
+    async def scenario() -> None:
+        daemon = ASRDaemon(
+            port=0,
+            transcriber=FakeTranscriber(),
+            recorder_factory=lambda: recorder,
+            partial_transcriber=partial_engine,
+            partials_enabled=False,
+            partial_interval=0.02,
+        )
+        await daemon.start()
+        port = daemon.bound_port
+        assert port is not None
+        try:
+            responses = await exchange(
+                port,
+                b'{"cmd":"record_start"}\n{"cmd":"record_partial"}\n{"cmd":"record_stop"}\n',
+                3,
+            )
+            assert responses[0] == {"ok": True}
+            assert responses[1] == {"ok": True, "partial": False}
+            assert responses[2]["ok"] is True
+            assert partial_engine.calls == []
+        finally:
+            await daemon.shutdown()
+
+    asyncio.run(scenario())

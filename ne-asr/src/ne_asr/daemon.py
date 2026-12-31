@@ -19,6 +19,8 @@ import sys
 import time
 from typing import Any, Callable
 
+import numpy as np
+
 from ne_asr import config, protocol
 from ne_asr.audio import AudioCaptureError, AudioRecorder
 from ne_asr.asr import ASRError, Transcriber
@@ -27,6 +29,9 @@ from ne_asr.config import ConfigError, ModelResolutionError, server_port
 LOGGER = logging.getLogger("ne_asr.daemon")
 
 RecorderFactory = Callable[[], AudioRecorder]
+
+#: Skip a live pass until at least this much audio has been captured.
+MIN_PARTIAL_AUDIO_S = 0.5
 
 
 class ASRDaemon:
@@ -42,6 +47,10 @@ class ASRDaemon:
         port: int = config.DEFAULT_PORT,
         transcriber: Any | None = None,
         recorder_factory: RecorderFactory = AudioRecorder,
+        partial_transcriber: Any | None = None,
+        partials_enabled: bool | None = None,
+        partial_interval: float | None = None,
+        partial_max_seconds: float | None = None,
     ) -> None:
         # Port 0 requests an ephemeral port (used by headless tests).
         if not 0 <= port <= 65535:
@@ -58,6 +67,23 @@ class ASRDaemon:
         self._shutdown_event = asyncio.Event()
         self._inference_lock = asyncio.Lock()
         self._client_tasks: set[asyncio.Task[Any]] = set()
+        # Live partial transcripts (realtime text while still speaking).
+        self._partials_enabled = (
+            config.partials_enabled() if partials_enabled is None else bool(partials_enabled)
+        )
+        self._partial_interval = (
+            config.partial_interval_seconds()
+            if partial_interval is None
+            else float(partial_interval)
+        )
+        self._partial_max_s = (
+            config.partial_max_seconds()
+            if partial_max_seconds is None
+            else float(partial_max_seconds)
+        )
+        self._partial_transcriber = partial_transcriber
+        self._partial_task: asyncio.Task[Any] | None = None
+        self._last_partial: dict[str, Any] | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -134,6 +160,8 @@ class ASRDaemon:
         if self._recording and self._recorder is not None:
             with contextlib.suppress(Exception):
                 self._recorder.abort()
+        with contextlib.suppress(Exception):
+            await self._cancel_partial_task()
         self._recording = False
         self._record_started_at = None
         self._shutdown_event.set()
@@ -228,6 +256,8 @@ class ASRDaemon:
             return self._handle_record_start()
         if cmd == protocol.CMD_RECORD_STOP:
             return await self._handle_record_stop()
+        if cmd == protocol.CMD_RECORD_PARTIAL:
+            return self._handle_record_partial()
         if cmd == protocol.CMD_SHUTDOWN:
             self.request_shutdown("protocol shutdown command")
             return protocol.ok_response(shutting_down=True)
@@ -259,6 +289,8 @@ class ASRDaemon:
             )
         self._recording = True
         self._record_started_at = time.monotonic()
+        self._last_partial = None
+        self._start_partial_task()
         LOGGER.info("Recording started")
         return protocol.ok_response()
 
@@ -268,6 +300,7 @@ class ASRDaemon:
                 "not_recording",
                 "No recording is in progress. Send record_start before record_stop.",
             )
+        await self._cancel_partial_task()
         self._recording = False
         held_ms = (
             int(round((time.monotonic() - self._record_started_at) * 1000))
@@ -332,6 +365,123 @@ class ASRDaemon:
             len(text),
         )
         return protocol.transcript_response(text, language, duration_ms)
+
+    # -- live partial transcripts (realtime text while speaking) -------------
+
+    def _start_partial_task(self) -> None:
+        """Spawn the background loop that keeps a live transcript fresh."""
+        if not self._partials_enabled:
+            return
+        recorder = self._recorder
+        if recorder is None or not callable(getattr(recorder, "snapshot", None)):
+            return  # fake/legacy recorders cannot expose live audio
+        if self._partial_task is not None and not self._partial_task.done():
+            return
+        self._partial_task = asyncio.create_task(self._partial_loop())
+
+    async def _cancel_partial_task(self) -> None:
+        task, self._partial_task = self._partial_task, None
+        self._last_partial = None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    def _get_partial_transcriber(self) -> Any:
+        """Fast model for live passes; falls back to the primary model.
+
+        The fast model is only used when it is already cached locally
+        (see :func:`ne_asr.config.resolve_partial_model`); otherwise the
+        primary transcription model is shared, so memory never doubles for
+        a model that would have to be downloaded first.
+        """
+        if self._partial_transcriber is None:
+            resolution = config.resolve_partial_model()
+            if resolution is None:
+                LOGGER.info(
+                    "No cached live-partial model; live passes use the primary model"
+                )
+                self._partial_transcriber = self._transcriber
+            else:
+                LOGGER.info("Live partials use model %s", resolution.repo_id)
+                self._partial_transcriber = Transcriber(model_resolution=resolution)
+        return self._partial_transcriber
+
+    def _partial_pass(self, samples: np.ndarray) -> dict[str, Any] | None:
+        """Run one live transcription pass (worker thread); ``None`` if useless."""
+        started = time.perf_counter()
+        try:
+            engine = self._get_partial_transcriber()
+            text, info = engine.transcribe(samples)
+        except Exception as exc:  # noqa: BLE001 - live preview must never break recording
+            LOGGER.info("Live partial pass failed: %s", exc)
+            return None
+        if not isinstance(text, str):
+            text = str(text)
+        text = text.strip()
+        if not text:
+            return None
+        language = info.get("language_label") if isinstance(info, dict) else None
+        if language not in protocol.LANGUAGE_LABELS:
+            language = protocol.DEFAULT_LANGUAGE
+        sample_rate = int(getattr(self._recorder, "sample_rate", 16000))
+        return protocol.partial_response(
+            text,
+            language,
+            int(round(samples.size * 1000 / sample_rate)),
+            inference_s=time.perf_counter() - started,
+        )
+
+    async def _partial_loop(self) -> None:
+        """Refresh ``_last_partial`` while recording (canceled on record_stop).
+
+        Each pass transcribes at most the most recent ``partial_max_seconds``
+        of audio so a long recording never makes a live pass slower than the
+        final transcription. Passes never run while the final transcription
+        holds the inference lock.
+        """
+        recorder = self._recorder
+        sample_rate = int(getattr(recorder, "sample_rate", 16000))
+        max_samples = max(1, int(self._partial_max_s * sample_rate))
+        min_samples = max(1, int(MIN_PARTIAL_AUDIO_S * sample_rate))
+        last_size = -1
+        try:
+            while self._recording:
+                await asyncio.sleep(self._partial_interval)
+                if not self._recording:
+                    break
+                if self._inference_lock.locked():
+                    continue  # the final transcription has priority
+                try:
+                    snapshot = recorder.snapshot()
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.debug("snapshot() failed; stopping live partials: %s", exc)
+                    return
+                size = int(getattr(snapshot, "size", 0))
+                if size < min_samples or size == last_size:
+                    continue  # not enough speech yet, or nothing new recorded
+                last_size = size
+                tail = np.asarray(snapshot, dtype=np.float32)[-max_samples:]
+                result = await asyncio.to_thread(self._partial_pass, tail)
+                if result is not None and self._recording:
+                    self._last_partial = result
+                    LOGGER.debug(
+                        "Live partial updated: %d chars over %.1fs of audio",
+                        len(result.get("text", "")),
+                        result.get("duration_ms", 0) / 1000.0,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - never crash the daemon
+            LOGGER.exception("Live partial loop stopped unexpectedly")
+
+    def _handle_record_partial(self) -> dict[str, Any]:
+        """Return the newest live transcript, or ``partial: false`` if none."""
+        partial = self._last_partial if self._recording else None
+        if not isinstance(partial, dict):
+            return protocol.no_partial_response()
+        return dict(partial)
 
 
 async def _serve(port: int) -> None:

@@ -403,6 +403,14 @@ class AudioRecorder:
             pass
         return self._ring.snapshot()
 
+    def snapshot(self) -> np.ndarray:
+        """Return a copy of the audio captured so far (capture keeps running).
+
+        Used by the daemon to run live partial transcriptions while the user
+        is still speaking; :meth:`stop` still returns the full recording.
+        """
+        return self._ring.snapshot()
+
     def stop_and_trim(self) -> np.ndarray:
         """Stop capture, then trim leading/trailing silence (empty if none)."""
         return trim_silence(self.stop(), self.vad)
