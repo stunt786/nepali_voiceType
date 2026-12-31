@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ne-asr"
+version = "0.1.0"
+description = "Offline Nepali/English code-switched desktop dictation (Linux MVP)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "faster-whisper>=1.2.0",
+    "huggingface-hub>=0.27",
+    "numpy>=1.26",
+    "sounddevice>=0.5",
+]
+
+[project.optional-dependencies]
+x11 = ["pynput>=1.7"]
+evdev = ["evdev>=1.7"]
+tray = ["pystray>=0.19", "Pillow>=10"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ne-asr-daemon = "ne_asr.daemon:main"
+ne-asr-injector = "ne_asr.injector:main"
+ne-asr-ui = "ne_asr.ui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+# PyGObject's Gtk/asyncio integration emits per-event-loop DeprecationWarnings
+# from gi internals (not project code) during the GTK UI tests; silence only
+# warnings raised inside the gi package itself.
+filterwarnings = [
+    "ignore::DeprecationWarning:gi.events",
+    "ignore::DeprecationWarning:gi.overrides",
+]
+markers = [
+    "smoke: loads the real ASR model and transcribes the bundled fixture",
+    "ui: needs a display for GTK4 window tests (use xvfb-run -a if headless)",
+]
